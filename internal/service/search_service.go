@@ -1,11 +1,14 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"parser/internal/ai"
 	"parser/internal/models"
@@ -16,6 +19,8 @@ import (
 const (
 	rerankBatchSize = 10
 	rerankWorkers   = 2
+	semanticLimit   = 100
+	maxSearchResults = 10
 )
 
 type rerankRequest struct {
@@ -37,13 +42,27 @@ type rerankResult struct {
 	products []parser.Product
 }
 
+type SemanticClient interface {
+	Embed(context.Context, []string) ([][]float32, error)
+	Rerank(context.Context, string, []string) ([]float64, error)
+}
+
+type semanticRepository interface {
+	SearchSimilar([]float32, models.Filters, int) ([]parser.Product, error)
+}
+
 type searchService struct {
-	repo   repository.Repository
-	aiChat ai.ClientService
+	repo     repository.Repository
+	aiChat   ai.ClientService
+	mlClient SemanticClient
 }
 
 func NewSearchService(repo repository.Repository, aiChat ai.ClientService) SearchService {
 	return &searchService{repo: repo, aiChat: aiChat}
+}
+
+func NewSearchServiceWithML(repo repository.Repository, aiChat ai.ClientService, mlClient SemanticClient) SearchService {
+	return &searchService{repo: repo, aiChat: aiChat, mlClient: mlClient}
 }
 
 func (s *searchService) Chat(message string) ([]parser.Product, error) {
@@ -74,8 +93,13 @@ func (s *searchService) Chat(message string) ([]parser.Product, error) {
 		return nil, fmt.Errorf("invalid price range: minimum exceeds maximum")
 	}
 	log.Println(filter)
-	// Keep explicit category and price constraints. If the strict text search
-	// returns nothing, progressively relax only keyword groups.
+
+	if s.mlClient != nil {
+		if products, ok := s.semanticSearch(message, filter); ok {
+			return limitProducts(products, maxSearchResults), nil
+		}
+	}
+
 	products, err := s.repo.GetProducts(filter)
 	if err != nil {
 		return nil, fmt.Errorf("search products: %w", err)
@@ -93,7 +117,101 @@ func (s *searchService) Chat(message string) ([]parser.Product, error) {
 		return []parser.Product{}, nil
 	}
 
-	return s.rerank(products, message), nil
+	return limitProducts(s.rerank(products, message), maxSearchResults), nil
+}
+
+func (s *searchService) semanticSearch(query string, filter models.Filters) ([]parser.Product, bool) {
+	vectorRepo, ok := s.repo.(semanticRepository)
+	if !ok {
+		return nil, false
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	queryVectors, err := s.mlClient.Embed(ctx, []string{query})
+	if err != nil || len(queryVectors) != 1 {
+		log.Printf("semantic query embedding failed: %v", err)
+		return nil, false
+	}
+
+	semanticProducts, err := vectorRepo.SearchSimilar(queryVectors[0], filter, semanticLimit)
+	if err != nil {
+		log.Printf("semantic database search failed: %v", err)
+		return nil, false
+	}
+
+	var lexicalProducts []parser.Product
+	if len(filter.Keywords) > 0 {
+		var lexicalErr error
+		lexicalProducts, lexicalErr = s.repo.GetProducts(filter)
+		if lexicalErr != nil {
+			log.Printf("lexical candidate search failed: %v", lexicalErr)
+		}
+	}
+
+	candidates := make([]parser.Product, 0, semanticLimit)
+	seen := make(map[string]struct{}, semanticLimit)
+	add := func(products []parser.Product) {
+		for _, product := range products {
+			if product.Link == "" {
+				continue
+			}
+			if _, exists := seen[product.Link]; exists {
+				continue
+			}
+			seen[product.Link] = struct{}{}
+			candidates = append(candidates, product)
+			if len(candidates) == semanticLimit {
+				return
+			}
+		}
+	}
+
+	// Reserve some candidate slots for lexical matches so exact article numbers
+	// and product names are not crowded out by the semantic nearest neighbors.
+	semanticHead := len(semanticProducts)
+	if semanticHead > semanticLimit*4/5 {
+		semanticHead = semanticLimit * 4 / 5
+	}
+	add(semanticProducts[:semanticHead])
+	add(lexicalProducts)
+	if len(candidates) < semanticLimit {
+		add(semanticProducts[semanticHead:])
+	}
+	if len(candidates) == 0 {
+		return nil, false
+	}
+
+	passages := make([]string, len(candidates))
+	for i, product := range candidates {
+		passages[i] = strings.Join([]string{
+			product.Title,
+			product.Category,
+			product.Info,
+			product.Description,
+		}, "\n")
+	}
+
+	scores, err := s.mlClient.Rerank(ctx, query, passages)
+	if err != nil {
+		log.Printf("ML reranking failed: %v", err)
+		return nil, false
+	}
+
+	order := make([]int, len(candidates))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(i, j int) bool {
+		return scores[order[i]] > scores[order[j]]
+	})
+
+	result := make([]parser.Product, 0, len(candidates))
+	for _, index := range order {
+		result = append(result, candidates[index])
+	}
+	return result, true
 }
 
 func (s *searchService) rerank(products []parser.Product, query string) []parser.Product {
@@ -155,7 +273,6 @@ func (s *searchService) rerankBatch(products []parser.Product, query string) []p
 
 	response, err := s.aiChat.Chat(string(body), ai.RerankPrompt, ai.RerankSchema)
 	if err != nil {
-		// Preserve the SQL result if the model is unavailable.
 		return products
 	}
 
@@ -181,7 +298,17 @@ func (s *searchService) rerankBatch(products []parser.Product, query string) []p
 		seen[link] = struct{}{}
 		result = append(result, product)
 	}
-	// An explicit empty links array means that the model found no relevant
-	// product. Return it as-is; only malformed/failed responses fall back.
 	return result
+}
+
+
+// limitProducts enforces the public search response limit after ranking.
+func limitProducts(products []parser.Product, limit int) []parser.Product {
+	if limit <= 0 {
+		return []parser.Product{}
+	}
+	if len(products) <= limit {
+		return products
+	}
+	return products[:limit]
 }
