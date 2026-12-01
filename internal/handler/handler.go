@@ -10,6 +10,8 @@ import (
 	"parser/internal/service"
 )
 
+const maxChatResponseProducts = 10
+
 type Handler struct {
 	parseService  service.ParseService
 	searchService service.SearchService
@@ -57,6 +59,11 @@ func (h *Handler) Chat(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, fmt.Sprint("Chat error: ", err), http.StatusInternalServerError)
 		return
+	}
+
+	// Enforce the public API limit at the HTTP boundary as a final safeguard.
+	if len(response) > maxChatResponseProducts {
+		response = response[:maxChatResponseProducts]
 	}
 
 	w.Header().Set("Content-Type", "application/json")
