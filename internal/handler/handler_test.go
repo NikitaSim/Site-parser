@@ -18,6 +18,7 @@ func (s searchServiceStub) Chat(string) ([]parser.Product, error) {
 	return s.products, nil
 }
 
+// Verify the limit on the actual HTTP response, not only in the search service.
 func TestChatLimitsHTTPResponseToTenProducts(t *testing.T) {
 	products := make([]parser.Product, 15)
 	for i := range products {
